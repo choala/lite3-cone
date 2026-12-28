@@ -5,6 +5,7 @@
 import argparse
 import math
 import os
+import subprocess
 import threading
 import time
 
@@ -237,6 +238,14 @@ class StartStopButton:
                     cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
 
 
+def play_on_robot(ip, name, delay=0.0):
+    """로봇의 ~/cone_audio/<name>.wav를 delay초 뒤 내장 스피커로 재생. 기다리지 않고 바로 반환하며,
+    반환값의 poll()이 None이 아니면 재생이 끝난 것(실패 포함)."""
+    return subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", f"ysc@{ip}",
+                             f"sleep {delay}; aplay -q -D plughw:0,0 cone_audio/{name}.wav"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+
+
 def window_open(window):
     try:
         return cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) >= 1
@@ -290,8 +299,10 @@ def main():
                            roll_deg=args.cam_roll, yaw_deg=args.cam_yaw)
 
     use_axis = args.control == "axis"
-    robot = None                      # START를 누를 때 연결 (대기 중에는 로봇에 아무 명령도 보내지 않음)
+    robot = None                      # 출발할 때 연결 (대기 중과 시작 음성 재생 중에는 로봇에 아무 명령도 보내지 않음)
     running, start_ok_t = False, 0.0
+    guiding = False                   # 안내 중 여부: STOP 후 재출발할 때 시작 음성을 반복하지 않기 위함
+    speech, speech_t = None, 0.0      # 재생 중인 시작 음성과 재생을 시작한 시각
     window = "cone_follower"
     button = StartStopButton(window, W)
 
@@ -309,6 +320,7 @@ def main():
     try:
         while True:
             t0 = time.time()
+            driving = running and (robot is not None or args.dry_run)   # 시작 음성이 끝나고 실제로 주행 중인지
             # 기억한 줄 방향은 로봇이 돈 만큼 반대로 돌려 로봇 좌표로 유지 (실주행에서만, 회전 명령≈실제 회전)
             if line_dir is not None and robot and prev_t is not None:
                 a = -w_f * (t0 - prev_t)
@@ -334,8 +346,8 @@ def main():
                 target, end_dir = pick_target(cones, args.offset, args.lookahead, use_dir)
                 if end_dir is not None:
                     line_dir, line_dir_t = end_dir, t0
-                if not running:
-                    v, w, state = 0.0, 0.0, "ready"             # START 대기: 인식 결과만 표시
+                if not driving:
+                    v, w, state = 0.0, 0.0, "ready"             # START 대기 또는 시작 음성 재생 중: 인식 결과만 표시
                 elif target:
                     last_seen, tracked = t0, True
                     v, w = pure_pursuit(target, args.v_max, args.w_max, args.v_min)
@@ -350,7 +362,7 @@ def main():
             w_f = 0.7 * w_f + 0.3 * w
 
             tx, ty = target if target else ("", "")
-            if running:               # 대기 구간은 기록하지 않음
+            if driving:               # 대기 구간은 기록하지 않음
                 log.write(f"{t0 - t_start:.3f},{len(cones)},{tx if tx == '' else f'{tx:.3f}'},"
                           f"{ty if ty == '' else f'{ty:.3f}'},{v:.3f},{w:.3f},{v_f:.3f},{w_f:.3f},{state},"
                           + (f"{use_dir[0]:.3f},{use_dir[1]:.3f}," if use_dir is not None and len(cones) == 1 else ",,")
@@ -386,18 +398,28 @@ def main():
                     if robot:
                         robot.release(use_axis)
                         robot = None
-                    running = False
-                    start_ok_t = time.time() + 1.0         # STOP 더블클릭이나 자동 정지 직후의 클릭으로 재출발하지 않게
+                    if course_end:
+                        play_on_robot(args.robot_ip, "arrive", delay=1.5)   # 걸음이 완전히 멈춘 뒤 재생
+                        guiding = False
+                    running, speech = False, None
+                    start_ok_t = time.time() + (2.5 if course_end else 1.0)         # STOP 더블클릭이나 자동 정지 직후의 클릭으로 재출발하지 않게
                 elif time.time() >= start_ok_t:
-                    print("START: 주행을 시작합니다.")
-                    if not args.dry_run:
-                        robot = Lite3UDP(args.robot_ip)
-                        robot.start_heartbeat()
-                        robot.prepare_axis_control(args.gait) if use_axis else robot.prepare_velocity_control(args.gait)
+                    if not args.dry_run and not guiding:
+                        print("START: 시작 음성이 끝나면 출발합니다.")
+                        speech, speech_t = play_on_robot(args.robot_ip, "start"), time.time()
+                    else:
+                        print("START: 주행을 시작합니다.")
                     running = True
                 # 이전 주행/대기 중의 상태를 지우고 새로 시작
                 v_f, w_f, last_seen, tracked = 0.0, 0.0, 0.0, False
                 line_dir, prev_t = None, None
+            # 시작 음성이 끝나면 로봇에 연결해 출발 (재생에 실패하거나 15초가 넘으면 음성 없이 출발)
+            if (running and robot is None and not args.dry_run
+                    and (speech is None or speech.poll() is not None or time.time() - speech_t > 15.0)):
+                robot = Lite3UDP(args.robot_ip)
+                robot.start_heartbeat()
+                robot.prepare_axis_control(args.gait) if use_axis else robot.prepare_velocity_control(args.gait)
+                guiding, speech = True, None
                 continue
             time.sleep(max(0.0, period - (time.time() - t0)))
     except KeyboardInterrupt:
