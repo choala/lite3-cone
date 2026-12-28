@@ -260,7 +260,7 @@ def main():
     ap.add_argument("--rtsp", default=None, help="기본: rtsp://<robot-ip>:8554/test")
     ap.add_argument("--detector", choices=["hsv", "yolo"], default="yolo")
     ap.add_argument("--weights", default="runs/detect/train/weights/best.pt")
-    ap.add_argument("--conf", type=float, default=0.5, help="YOLO 신뢰도 임계값")
+    ap.add_argument("--conf", type=float, default=0.3, help="YOLO 신뢰도 임계값")
     ap.add_argument("--calib", default="calib.npz", help="calibrate_camera.py 결과 .npz")
     ap.add_argument("--cam-height", type=float, default=0.365, help="카메라 지면 높이 m (실측)")
     ap.add_argument("--cam-pitch", type=float, default=-17.5, help="카메라 상하 각도 deg (+아래로 숙임, −위로 들림)")
