@@ -13,7 +13,7 @@ from cone_follower import GroundProjector, HSVDetector
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", default="raw_images", help="라벨링할 사진 폴더")
-    ap.add_argument("--root", default=os.path.expanduser("~/lite3-cone"),
+    ap.add_argument("--root", default=os.path.dirname(os.path.abspath(__file__)),
                     help="Label Studio LOCAL_FILES_DOCUMENT_ROOT와 같은 경로")
     ap.add_argument("--out", default="ls_tasks.json")
     ap.add_argument("--calib", default="calib.npz")
