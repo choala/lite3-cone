@@ -1,6 +1,7 @@
 # 형광 주황 콘 라인 추종 주행
 # 콘을 좌측에 두고 한 줄 커브를 따라가는 Pure Pursuit 제어
-# 키 조작: [q] 종료(정지 후 Manual 모드 복귀) / Ctrl+C 도 동일
+# 화면 버튼: [START] 주행 시작 / [STOP] 정지 후 Manual 모드 복귀(다시 START 가능)
+# 키 조작: [q] 종료(정지 후 Manual 모드 복귀) / Ctrl+C, 창 닫기도 동일
 import argparse
 import math
 import os
@@ -207,6 +208,43 @@ def pure_pursuit(target, v_max, w_max, v_min=0.12):
 
 
 # ============================================================
+# 카메라 화면의 START / STOP 버튼 (오른쪽 위)
+# ============================================================
+class StartStopButton:
+    W, H, MARGIN = 150, 50, 10
+
+    def __init__(self, window, frame_w):
+        self.x, self.y = frame_w - self.W - self.MARGIN, self.MARGIN
+        self.clicked = False
+        cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
+        cv2.setMouseCallback(window, self._on_mouse)
+
+    def _on_mouse(self, event, x, y, flags, param):
+        if (event == cv2.EVENT_LBUTTONDOWN
+                and self.x <= x <= self.x + self.W and self.y <= y <= self.y + self.H):
+            self.clicked = True
+
+    def pop_click(self):
+        clicked, self.clicked = self.clicked, False
+        return clicked
+
+    def draw(self, frame, running):
+        label, color = ("STOP", (0, 0, 200)) if running else ("START", (0, 150, 0))
+        cv2.rectangle(frame, (self.x, self.y), (self.x + self.W, self.y + self.H), color, -1)
+        cv2.rectangle(frame, (self.x, self.y), (self.x + self.W, self.y + self.H), (255, 255, 255), 2)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)
+        cv2.putText(frame, label, (self.x + (self.W - tw) // 2, self.y + (self.H + th) // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+
+
+def window_open(window):
+    try:
+        return cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) >= 1
+    except cv2.error:                 # macOS는 닫힌 창을 조회하면 예외 발생
+        return False
+
+
+# ============================================================
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--robot-ip", default="192.168.1.120")
@@ -236,7 +274,7 @@ def main():
     ap.add_argument("--dir-memory", type=float, default=6.0,
                     help="콘이 1개만 보일 때 직전 줄 방향을 기억해 쓰는 시간 s (0: 끔, 정면으로 가정)")
     ap.add_argument("--end-timeout", type=float, default=2.0,
-                    help="콘을 한 번 따라간 뒤 이 시간(s) 동안 콘이 없으면 코스 종료로 보고 자동 종료 (0: 끔)")
+                    help="콘을 한 번 따라간 뒤 이 시간(s) 동안 콘이 없으면 코스 종료로 보고 정지 후 START 대기로 전환 (0: 끔)")
     ap.add_argument("--dry-run", action="store_true", help="명령 전송 없이 인식/계산만")
     args = ap.parse_args()
 
@@ -252,16 +290,16 @@ def main():
                            roll_deg=args.cam_roll, yaw_deg=args.cam_yaw)
 
     use_axis = args.control == "axis"
-    robot = None
-    if not args.dry_run:
-        robot = Lite3UDP(args.robot_ip)
-        robot.start_heartbeat()
-        robot.prepare_axis_control(args.gait) if use_axis else robot.prepare_velocity_control(args.gait)
+    robot = None                      # START를 누를 때 연결 (대기 중에는 로봇에 아무 명령도 보내지 않음)
+    running, start_ok_t = False, 0.0
+    window = "cone_follower"
+    button = StartStopButton(window, W)
 
     log_path = args.log or time.strftime("run_%Y%m%d_%H%M%S.csv")
     log = open(log_path, "w")
     log.write("t,cones,tgt_x,tgt_y,v_cmd,w_cmd,v_f,w_f,state,dir_x,dir_y,cone_xy\n")
     print(f"주행 기록: {log_path}")
+    print("대기 중: 카메라 화면의 START 버튼을 누르면 주행을 시작합니다.")
 
     t_start = time.time()
     last_seen, v_f, w_f = 0.0, 0.0, 0.0
@@ -296,7 +334,9 @@ def main():
                 target, end_dir = pick_target(cones, args.offset, args.lookahead, use_dir)
                 if end_dir is not None:
                     line_dir, line_dir_t = end_dir, t0
-                if target:
+                if not running:
+                    v, w, state = 0.0, 0.0, "ready"             # START 대기: 인식 결과만 표시
+                elif target:
                     last_seen, tracked = t0, True
                     v, w = pure_pursuit(target, args.v_max, args.w_max, args.v_min)
                     state = "track"
@@ -310,10 +350,11 @@ def main():
             w_f = 0.7 * w_f + 0.3 * w
 
             tx, ty = target if target else ("", "")
-            log.write(f"{t0 - t_start:.3f},{len(cones)},{tx if tx == '' else f'{tx:.3f}'},"
-                      f"{ty if ty == '' else f'{ty:.3f}'},{v:.3f},{w:.3f},{v_f:.3f},{w_f:.3f},{state},"
-                      + (f"{use_dir[0]:.3f},{use_dir[1]:.3f}," if use_dir is not None and len(cones) == 1 else ",,")
-                      + " ".join(f"{x:.2f}:{y:.2f}" for x, y in cones) + "\n")
+            if running:               # 대기 구간은 기록하지 않음
+                log.write(f"{t0 - t_start:.3f},{len(cones)},{tx if tx == '' else f'{tx:.3f}'},"
+                          f"{ty if ty == '' else f'{ty:.3f}'},{v:.3f},{w:.3f},{v_f:.3f},{w_f:.3f},{state},"
+                          + (f"{use_dir[0]:.3f},{use_dir[1]:.3f}," if use_dir is not None and len(cones) == 1 else ",,")
+                          + " ".join(f"{x:.2f}:{y:.2f}" for x, y in cones) + "\n")
 
             if robot:
                 if use_axis:   # 축 명령의 +turn은 우회전이므로 좌회전(+w)을 음수로 변환
@@ -325,14 +366,39 @@ def main():
                 tgt = None if not target else tuple(round(float(a), 2) for a in target)
                 cv2.putText(frame, f"cones={len(cones)} v={v_f:.2f} w={w_f:.2f} tgt={tgt}",
                             (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-                cv2.imshow("cone_follower", frame)
+                button.draw(frame, running)
+                cv2.imshow(window, frame)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
-            # 코스 종료: 따라가던 콘이 end-timeout 동안 안 보이면 정지 후 종료 (리모컨 조작과 명령이 겹치지 않게)
-            if (robot and args.end_timeout > 0 and tracked
-                    and state == "stop" and t0 - last_seen > args.end_timeout):
-                print(f"콘이 {args.end_timeout:.0f}초 동안 보이지 않아 코스 종료로 판단: 정지 후 종료합니다.")
-                break
+                if not window_open(window):   # 창을 닫으면 버튼도 없으므로 종료
+                    break
+            # 코스 종료: 따라가던 콘이 end-timeout 동안 안 보이면 STOP과 똑같이 처리 (리모컨 조작과 명령이 겹치지 않게)
+            course_end = (robot and args.end_timeout > 0 and tracked
+                          and state == "stop" and t0 - last_seen > args.end_timeout)
+            clicked = button.pop_click()
+            if clicked or course_end:
+                if running:
+                    if course_end:
+                        print(f"콘이 {args.end_timeout:.0f}초 동안 보이지 않아 코스 종료로 판단: "
+                              "정지 후 Manual 모드로 복귀합니다. START로 다시 출발할 수 있습니다.")
+                    else:
+                        print("STOP: 정지 후 Manual 모드로 복귀합니다.")
+                    if robot:
+                        robot.release(use_axis)
+                        robot = None
+                    running = False
+                    start_ok_t = time.time() + 1.0         # STOP 더블클릭이나 자동 정지 직후의 클릭으로 재출발하지 않게
+                elif time.time() >= start_ok_t:
+                    print("START: 주행을 시작합니다.")
+                    if not args.dry_run:
+                        robot = Lite3UDP(args.robot_ip)
+                        robot.start_heartbeat()
+                        robot.prepare_axis_control(args.gait) if use_axis else robot.prepare_velocity_control(args.gait)
+                    running = True
+                # 이전 주행/대기 중의 상태를 지우고 새로 시작
+                v_f, w_f, last_seen, tracked = 0.0, 0.0, 0.0, False
+                line_dir, prev_t = None, None
+                continue
             time.sleep(max(0.0, period - (time.time() - t0)))
     except KeyboardInterrupt:
         pass
