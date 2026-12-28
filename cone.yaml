@@ -1,0 +1,7 @@
+# YOLO 콘 데이터셋 설정
+# 단일 클래스 orange_cone
+path: ./dataset
+train: images/train
+val: images/val
+names:
+  0: orange_cone
