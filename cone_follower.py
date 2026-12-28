@@ -128,18 +128,46 @@ class GroundProjector:
 # ============================================================
 # 목표점 계산 (콘 = 로봇 좌측 고정) + Pure Pursuit
 # ============================================================
-def order_cones(cones, max_gap=1.5):
-    """보이는 콘을 가까운 콘부터 줄 순서로 연결. 진행 방향을 거꾸로 가거나 너무 먼 콘은 제외."""
+def left_of_line(p, line):
+    """점 p가 콘 줄(양 끝을 3m씩 연장)에서 떨어진 거리 m. 진행 방향 왼쪽이면 +, 오른쪽이면 -."""
+    ext = 3.0
+    first, last = line[1] - line[0], line[-1] - line[-2]
+    pts = [line[0] - ext * first / (np.linalg.norm(first) + 1e-6), *line,
+           line[-1] + ext * last / (np.linalg.norm(last) + 1e-6)]
+    best = None
+    for a, b in zip(pts, pts[1:]):
+        seg = b - a
+        e = p - a - np.clip((p - a) @ seg / max(seg @ seg, 1e-9), 0.0, 1.0) * seg
+        dist = np.linalg.norm(e)
+        if best is None or dist < abs(best):
+            best = dist if seg[0] * e[1] - seg[1] * e[0] > 0 else -dist
+    return best
+
+
+def order_cones(cones, line=None, max_gap=1.5, max_left=0.6):
+    """보이는 콘을 가까운 콘부터 줄 순서로 연결. 진행 방향을 거꾸로 가거나 너무 먼 콘은 제외.
+    line: 직전에 따라가던 콘 줄. 왼쪽 창문에 비친 콘(실제 줄보다 왼쪽에 나타남)을 거르는 데 사용."""
     pts = [np.array(c, float) for c in cones if c[0] > -0.2]
-    if not pts:
+    near = pts if line is None else [p for p in pts if left_of_line(p, line) < max_left]
+    if not near:
         return []
-    chain = [min(pts, key=np.linalg.norm)]
+    chain = [min(near, key=np.linalg.norm)]
     rest = [p for p in pts if p is not chain[0]]
     heading = np.array([1.0, 0.0])
+
+    def straight(p):                  # 지금 콘에서 줄 방향으로 곧게 이어지는 콘인지 (약 ±37°)
+        d = p - chain[-1]
+        return 0.3 < np.linalg.norm(d) <= max_gap and d @ heading >= 0.8 * np.linalg.norm(d)
+
     while rest:
         nxt = min(rest, key=lambda p: np.linalg.norm(p - chain[-1]))
         d = nxt - chain[-1]
         dist = np.linalg.norm(d)
+        # 왼쪽으로 60° 넘게 꺾이는데 곧게 이어지는 콘이 따로 있으면(또는 방금 보였으면) 비친 콘으로 보고 제외
+        if (dist <= max_gap and d @ heading < 0.5 * dist and heading[0] * d[1] - heading[1] * d[0] > 0
+                and any(straight(p) for p in rest + (line or []))):
+            rest = [p for p in rest if p is not nxt]
+            continue
         if dist > max_gap or d @ heading < -0.2 * dist:   # 줄이 끊기거나 100° 이상 꺾이면 중단
             break
         heading = d / (dist + 1e-6)
@@ -187,18 +215,18 @@ def path_target(path, lookahead):
     return tuple(path[-1])
 
 
-def pick_target(cones, offset, lookahead, single_dir=None):
+def pick_target(cones, offset, lookahead, single_dir=None, line=None):
     """cones: [(X,Y)] 로봇 좌표. 콘 줄 오른쪽 offset 경로 위 lookahead 앞 지점을 목표점으로 반환.
-    반환: (목표점, 줄 끝 방향). 줄 끝 방향은 콘 2개 이상일 때만 계산(콘 1개일 때 쓰려고 기억)."""
-    chain = order_cones(cones)
+    반환: (목표점, 줄 끝 방향, 연결한 콘 줄). 줄 끝 방향은 콘 2개 이상일 때만 계산(콘 1개일 때 쓰려고 기억)."""
+    chain = order_cones(cones, line)
     if not chain:
-        return None, None
+        return None, None, chain
     end_dir = None
     if len(chain) >= 2:
         d = chain[-1] - chain[-2]
         end_dir = d / (np.linalg.norm(d) + 1e-6)
     path = offset_path(chain, offset, extend=lookahead + 1.0, single_dir=single_dir)
-    return path_target(path, lookahead), end_dir
+    return path_target(path, lookahead), end_dir, chain
 
 
 def pure_pursuit(target, v_max, w_max, v_min=0.12):
@@ -316,6 +344,7 @@ def main():
     last_seen, v_f, w_f = 0.0, 0.0, 0.0
     tracked = False                   # 콘을 한 번이라도 따라갔는지 (출발 전 대기와 코스 종료 구분)
     line_dir, line_dir_t, prev_t = None, 0.0, None   # 기억한 줄 방향(로봇 좌표)과 저장 시각
+    line, line_t = None, 0.0          # 직전에 따라가던 콘 줄(로봇 좌표, 콘 2개 이상)과 본 시각
     period = 1.0 / 20.0               # 축 명령은 20Hz 이상 필요
     try:
         while True:
@@ -326,6 +355,13 @@ def main():
                 a = -w_f * (t0 - prev_t)
                 line_dir = np.array([math.cos(a) * line_dir[0] - math.sin(a) * line_dir[1],
                                      math.sin(a) * line_dir[0] + math.cos(a) * line_dir[1]])
+            # 기억한 콘 줄도 로봇이 움직인 만큼 옮기고, 1초가 지나면 버림
+            if line is not None and t0 - line_t > 1.0:
+                line = None
+            if line is not None and robot and prev_t is not None:
+                a, fwd = -w_f * (t0 - prev_t), np.array([v_f * (t0 - prev_t), 0.0])
+                rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+                line = [rot @ (p - fwd) for p in line]
             prev_t = t0
             use_dir = None
             if (line_dir is not None and args.dir_memory > 0
@@ -343,7 +379,9 @@ def main():
                         cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
                         cv2.putText(frame, f"{p[0]:.1f},{p[1]:.1f}", (int(x1), int(y1) - 5),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-                target, end_dir = pick_target(cones, args.offset, args.lookahead, use_dir)
+                target, end_dir, chain = pick_target(cones, args.offset, args.lookahead, use_dir, line)
+                if len(chain) >= 2:
+                    line, line_t = chain, t0
                 if end_dir is not None:
                     line_dir, line_dir_t = end_dir, t0
                 if not driving:
@@ -412,7 +450,7 @@ def main():
                     running = True
                 # 이전 주행/대기 중의 상태를 지우고 새로 시작
                 v_f, w_f, last_seen, tracked = 0.0, 0.0, 0.0, False
-                line_dir, prev_t = None, None
+                line_dir, line, prev_t = None, None, None
             # 시작 음성이 끝나면 로봇에 연결해 출발 (재생에 실패하거나 15초가 넘으면 음성 없이 출발)
             if (running and robot is None and not args.dry_run
                     and (speech is None or speech.poll() is not None or time.time() - speech_t > 15.0)):
